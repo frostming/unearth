@@ -107,11 +107,12 @@ class Link:
 
     @property
     def dist_info_link(self) -> Link | None:
-        return (
-            type(self)(f"{self.url_without_fragment}.metadata", self.comes_from)
-            if self.dist_info_metadata
-            else None
-        )
+        if not self.dist_info_metadata:
+            return None
+        url = self.parsed._replace(
+            path=f"{self.parsed.path}.metadata", fragment=""
+        ).geturl()
+        return type(self)(url, self.comes_from)
 
     @property
     def is_wheel(self) -> bool:
