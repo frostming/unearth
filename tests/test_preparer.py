@@ -1,11 +1,15 @@
 import errno
+import io
 import os
+import sys
+import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
 
 from unearth import Link
-from unearth.preparer import unpack_link
+from unearth.preparer import unpack_archive, unpack_link
 
 WHEEL_NAME = "click-8.1.3-py3-none-any.whl"
 WHEEL_LINK = Link(f"https://pypi.org/files/{WHEEL_NAME}")
@@ -192,3 +196,42 @@ def test_unpack_cross_device_wheel_destination_is_symlink(
     assert original.read_bytes() == b"previous wheel"
     assert list(target.parent.iterdir()) == [target]
     assert not (download_dir / WHEEL_NAME).exists()
+
+
+def _make_tar_gz(path):
+    with tarfile.open(path, "w:gz") as tar:
+        info = tarfile.TarInfo("pkg/script.sh")
+        data = b"#!/bin/sh\n"
+        info.size = len(data)
+        info.mode = 0o755
+        tar.addfile(info, io.BytesIO(data))
+
+
+def _make_zip(path):
+    with zipfile.ZipFile(path, "w") as zf:
+        info = zipfile.ZipInfo("pkg/script.sh")
+        info.external_attr = (0o100755) << 16
+        zf.writestr(info, b"#!/bin/sh\n")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="umask is not meaningful on Windows"
+)
+@pytest.mark.parametrize(
+    "name, make_archive",
+    [("pkg.tar.gz", _make_tar_gz), ("pkg.zip", _make_zip)],
+)
+def test_unpack_archive_preserves_umask(tmp_path, name, make_archive):
+    archive = tmp_path / name
+    make_archive(archive)
+    dest = tmp_path / "dest"
+
+    old = os.umask(0o027)
+    try:
+        unpack_archive(archive, dest)
+        assert os.umask(old) == 0o027
+    finally:
+        os.umask(old)
+
+    script = dest / "script.sh"
+    assert script.stat().st_mode & 0o777 == 0o751

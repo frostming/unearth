@@ -65,12 +65,19 @@ READ_CHUNK_SIZE = 8192
 logger = logging.getLogger(__name__)
 
 
+def current_umask() -> int:
+    """Get the current umask, which can only be read by setting it."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
 def set_extracted_file_to_default_mode_plus_executable(path: str) -> None:
     """
     Make file present at path have execute for user/group/world
     (chmod +x) is no-op on windows per python docs
     """
-    os.chmod(path, (0o777 & ~os.umask(0) | 0o111))
+    os.chmod(path, (0o777 & ~current_umask() | 0o111))
 
 
 def zip_item_is_executable(info: zipfile.ZipInfo) -> bool:
