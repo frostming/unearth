@@ -133,3 +133,30 @@ def test_link_split_auth_and_redact(url, splitted, redacted):
     link = Link(url)
     assert splitted == link.split_auth()
     assert link.redacted == redacted
+
+
+@pytest.mark.parametrize(
+    "suffix,expected_suffix",
+    [
+        ("", ".metadata"),
+        ("#sha256=abc", ".metadata"),
+        ("?download=1", ".metadata?download=1"),
+        ("?token=a%2Bb&download=1#sha256=abc", ".metadata?token=a%2Bb&download=1"),
+    ],
+)
+def test_dist_info_link_appends_metadata_to_path(suffix, expected_suffix):
+    url = "https://example.org/packages/demo-1.0-py3-none-any.whl"
+    link = Link(
+        url + suffix,
+        comes_from="https://example.org/simple/demo/",
+        dist_info_metadata=True,
+    )
+    metadata = link.dist_info_link
+    assert metadata is not None
+    assert metadata.url == url + expected_suffix
+    assert metadata.comes_from == link.comes_from
+    assert link.as_json()["metadata"] == url + expected_suffix
+
+
+def test_dist_info_link_missing_metadata():
+    assert Link("https://example.org/demo.whl?download=1").dist_info_link is None
