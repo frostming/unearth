@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
+import contextlib
 import functools
 import itertools
 import os
 import pathlib
 import posixpath
+import shutil
+import tempfile
 import warnings
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import AsyncIterator, Generator, Iterable, Sequence
 from datetime import datetime
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -19,20 +23,26 @@ from packaging.utils import BuildTag, canonicalize_name, parse_wheel_filename
 from packaging.version import parse as parse_version
 
 from unearth.auth import MultiDomainBasicAuth
-from unearth.collector import collect_links_from_location
+from unearth.collector import (
+    async_collect_links_from_location,
+    collect_links_from_location,
+)
 from unearth.evaluator import (
     Evaluator,
     FormatControl,
     Package,
     TargetPython,
+    async_validate_hashes,
     evaluate_package,
     is_equality_specifier,
     validate_hashes,
 )
-from unearth.fetchers import Fetcher
-from unearth.fetchers.sync import PyPIClient
+from unearth.fetchers import AsyncFetcher, AsyncPyPIClient, Fetcher, PyPIClient
+from unearth.fetchers.base import await_uninterruptible
 from unearth.link import Link
 from unearth.preparer import (
+    async_download_link,
+    async_unpack_link,
     download_link,
     noop_download_reporter,
     noop_unpack_reporter,
@@ -41,9 +51,15 @@ from unearth.preparer import (
 from unearth.utils import LazySequence
 
 if TYPE_CHECKING:
+    import sys
     from typing import TypedDict
 
     from unearth.preparer import DownloadReporter, UnpackReporter
+
+    if sys.version_info >= (3, 11):
+        from typing import Self
+    else:
+        from typing_extensions import Self
 
     class Source(TypedDict):
         url: str
@@ -68,6 +84,29 @@ def _check_legacy_session(session: Any) -> None:
         )
 
 
+@contextlib.asynccontextmanager
+async def _async_temporary_directory(prefix: str) -> AsyncIterator[str]:
+    """Create and clean up a temporary directory on worker threads."""
+    create_task: asyncio.Task[str] = asyncio.ensure_future(
+        asyncio.to_thread(tempfile.mkdtemp, prefix=prefix)
+    )
+    path: str | None = None
+    try:
+        path = await await_uninterruptible(create_task)
+        yield path
+    finally:
+
+        async def _cleanup() -> None:
+            dir_path = path
+            if dir_path is None:
+                with contextlib.suppress(BaseException):
+                    dir_path = await create_task
+            if dir_path is not None:
+                await asyncio.to_thread(shutil.rmtree, dir_path, ignore_errors=True)
+
+        await await_uninterruptible(_cleanup())
+
+
 class BestMatch(NamedTuple):
     """The best match for a package."""
 
@@ -79,32 +118,11 @@ class BestMatch(NamedTuple):
     candidates: Sequence[Package]
 
 
-class PackageFinder:
-    """The main class for the unearth package.
-
-    Args:
-        session: The session to use for the finder.
-            If not provided, a temporary session will be created.
-        index_urls: The index URLs to search for packages.
-        find_links: The links to search for packages.
-        trusted_hosts:: The trusted hosts.
-        target_python: The links must match
-            the target Python
-        ignore_compatibility: Whether to ignore the compatibility check
-        no_binary: The names of the packages to disallow wheels
-        only_binary: The names of the packages to disallow non-wheels
-        prefer_binary: The names of the packages to prefer binary
-            distributions even if newer sdist pacakges exist.
-        respect_source_order: If True, packages from the source coming earlier
-            are more preferred, even if they have lower versions.
-        verbosity: The verbosity level.
-        exclude_newer_than: A datetime that when provided, excludes any version
-            newer than it.
-    """
+class _BasePackageFinder:
+    """Shared base class holding finder config, planning, evaluation and sorting."""
 
     def __init__(
         self,
-        session: Fetcher | None = None,
         *,
         index_urls: Iterable[str] = (),
         find_links: Iterable[str] = (),
@@ -131,29 +149,22 @@ class PackageFinder:
         self.no_binary = {canonicalize_name(name) for name in no_binary}
         self.only_binary = {canonicalize_name(name) for name in only_binary}
         self.prefer_binary = {canonicalize_name(name) for name in prefer_binary}
-        self.trusted_hosts = trusted_hosts
-        _check_legacy_session(session)
-        self._session = session
+        self.trusted_hosts: list[str] = list(trusted_hosts)
         self.respect_source_order = respect_source_order
         self.verbosity = verbosity
         self.exclude_newer_than = exclude_newer_than
+        #: Extra HTTP headers sent on index and find-links collection requests
+        #: (``GET`` and ``HEAD``). They are not forwarded to artifact downloads;
+        #: use ``MultiDomainBasicAuth`` or session-level auth for origin-scoped
+        #: credentials across multiple indexes.
         self.headers: dict[str, str] = {}
 
         self._tag_priorities = {
             tag: i for i, tag in enumerate(self.target_python.supported_tags())
         }
 
-    @property
-    def session(self) -> Fetcher:
-        if self._session is None:
-            index_urls = [
-                source["url"] for source in self.sources if source["type"] == "index"
-            ]
-            session = PyPIClient(trusted_hosts=self.trusted_hosts)
-            session.auth = MultiDomainBasicAuth(index_urls=index_urls)
-            atexit.register(session.close)
-            self._session = session
-        return self._session
+    def _index_urls(self) -> list[str]:
+        return [source["url"] for source in self.sources if source["type"] == "index"]
 
     def add_index_url(self, url: str) -> None:
         """Add an index URL to the finder search scope.
@@ -206,6 +217,14 @@ class PackageFinder:
             return Link(find_link)
         raise ValueError(f"Invalid find link or non-existing path: {find_link}")
 
+    def _build_source_request(
+        self, source: Source, package_name: str
+    ) -> tuple[Link, bool]:
+        """Build ``(location_link, expand)`` for one source entry."""
+        if source["type"] == "index":
+            return self._build_index_page_link(source["url"], package_name), False
+        return self._build_find_link(source["url"]), True
+
     def _evaluate_links(
         self, links: Iterable[Link], evaluator: Evaluator
     ) -> Iterable[Package]:
@@ -234,14 +253,6 @@ class PackageFinder:
             it = filter(evaluator, second_iter)
         return it
 
-    def _evaluate_hashes(
-        self, packages: Iterable[Package], hashes: dict[str, list[str]]
-    ) -> Iterable[Package]:
-        evaluator = functools.partial(
-            validate_hashes, hashes=hashes, session=self.session
-        )
-        return filter(evaluator, packages)
-
     def _sort_key(self, package: Package) -> tuple:
         """The key for sort, package with the largest value is the most preferred."""
         link = package.link
@@ -268,6 +279,108 @@ class PackageFinder:
             build_tag,
         )
 
+    def _sort_source_packages(
+        self, per_source_packages: Iterable[Iterable[Package]]
+    ) -> Iterable[Package]:
+        """Combine and sort packages across sources respecting ``respect_source_order``."""
+        if self.respect_source_order:
+            return itertools.chain.from_iterable(
+                sorted(result, key=self._sort_key, reverse=True)
+                for result in per_source_packages
+            )
+        all_packages = itertools.chain.from_iterable(per_source_packages)
+        return sorted(all_packages, key=self._sort_key, reverse=True)
+
+    @staticmethod
+    def _coerce_requirement(
+        requirement: packaging.requirements.Requirement | str,
+    ) -> packaging.requirements.Requirement:
+        if isinstance(requirement, str):
+            return packaging.requirements.Requirement(requirement)
+        return requirement
+
+    @staticmethod
+    def _resolve_allow_yanked(
+        requirement: packaging.requirements.Requirement,
+        allow_yanked: bool | None,
+    ) -> bool:
+        if allow_yanked is None:
+            return is_equality_specifier(requirement.specifier)
+        return allow_yanked
+
+
+class PackageFinder(_BasePackageFinder):
+    """The main class for the unearth package.
+
+    Args:
+        session: The session to use for the finder.
+            If not provided, a temporary session will be created.
+        index_urls: The index URLs to search for packages.
+        find_links: The links to search for packages.
+        trusted_hosts:: The trusted hosts.
+        target_python: The links must match
+            the target Python
+        ignore_compatibility: Whether to ignore the compatibility check
+        no_binary: The names of the packages to disallow wheels
+        only_binary: The names of the packages to disallow non-wheels
+        prefer_binary: The names of the packages to prefer binary
+            distributions even if newer sdist pacakges exist.
+        respect_source_order: If True, packages from the source coming earlier
+            are more preferred, even if they have lower versions.
+        verbosity: The verbosity level.
+        exclude_newer_than: A datetime that when provided, excludes any version
+            newer than it.
+    """
+
+    def __init__(
+        self,
+        session: Fetcher | None = None,
+        *,
+        index_urls: Iterable[str] = (),
+        find_links: Iterable[str] = (),
+        trusted_hosts: Iterable[str] = (),
+        target_python: TargetPython | None = None,
+        ignore_compatibility: bool = False,
+        no_binary: Iterable[str] = (),
+        only_binary: Iterable[str] = (),
+        prefer_binary: Iterable[str] = (),
+        respect_source_order: bool = False,
+        verbosity: int = 0,
+        exclude_newer_than: datetime | None = None,
+    ) -> None:
+        super().__init__(
+            index_urls=index_urls,
+            find_links=find_links,
+            trusted_hosts=trusted_hosts,
+            target_python=target_python,
+            ignore_compatibility=ignore_compatibility,
+            no_binary=no_binary,
+            only_binary=only_binary,
+            prefer_binary=prefer_binary,
+            respect_source_order=respect_source_order,
+            verbosity=verbosity,
+            exclude_newer_than=exclude_newer_than,
+        )
+        _check_legacy_session(session)
+        self._session = session
+
+    @property
+    def session(self) -> Fetcher:
+        if self._session is None:
+            session = PyPIClient(trusted_hosts=self.trusted_hosts)
+            session.auth = MultiDomainBasicAuth(index_urls=self._index_urls())
+            atexit.register(session.close)
+            self._session = session
+        return self._session
+
+    def _evaluate_hashes(
+        self, packages: Iterable[Package], hashes: dict[str, list[str]]
+    ) -> Iterable[Package]:
+        evaluator = functools.partial(
+            validate_hashes, hashes=hashes, session=self.session
+        )
+        return filter(evaluator, packages)
+
     def _find_packages(
         self, package_name: str, allow_yanked: bool = False
     ) -> Iterable[Package]:
@@ -283,32 +396,15 @@ class PackageFinder:
         evaluator = self.build_evaluator(package_name, allow_yanked)
 
         def find_one_source(source: Source) -> Iterable[Package]:
-            if source["type"] == "index":
-                link = self._build_index_page_link(source["url"], package_name)
-                result = self._evaluate_links(
-                    collect_links_from_location(
-                        self.session, link, headers=self.headers
-                    ),
-                    evaluator,
-                )
-            else:
-                link = self._build_find_link(source["url"])
-                result = self._evaluate_links(
-                    collect_links_from_location(
-                        self.session, link, expand=True, headers=self.headers
-                    ),
-                    evaluator,
-                )
-            if self.respect_source_order:
-                # Sort the result within the individual source.
-                return sorted(result, key=self._sort_key, reverse=True)
-            return result
+            link, expand = self._build_source_request(source, package_name)
+            return self._evaluate_links(
+                collect_links_from_location(
+                    self.session, link, expand=expand, headers=self.headers
+                ),
+                evaluator,
+            )
 
-        all_packages = itertools.chain.from_iterable(map(find_one_source, self.sources))
-        if self.respect_source_order:
-            return all_packages
-        # Otherwise, sort the result across all sources.
-        return sorted(all_packages, key=self._sort_key, reverse=True)
+        return self._sort_source_packages(map(find_one_source, self.sources))
 
     def find_all_packages(
         self,
@@ -337,12 +433,11 @@ class PackageFinder:
         requirement: packaging.requirements.Requirement,
         allow_yanked: bool | None = None,
     ) -> Generator[Package, None, None]:
-        if allow_yanked is None:
-            allow_yanked = is_equality_specifier(requirement.specifier)
+        resolved_yanked = self._resolve_allow_yanked(requirement, allow_yanked)
         if requirement.url:
             yield Package(requirement.name, None, link=Link(requirement.url))
         else:
-            yield from self._find_packages(requirement.name, allow_yanked)
+            yield from self._find_packages(requirement.name, resolved_yanked)
 
     def find_matches(
         self,
@@ -365,8 +460,7 @@ class PackageFinder:
         Returns:
             Sequence[Package]: The packages sorted by best match
         """
-        if isinstance(requirement, str):
-            requirement = packaging.requirements.Requirement(requirement)
+        requirement = self._coerce_requirement(requirement)
         return LazySequence(
             self._evaluate_hashes(
                 self._evaluate_packages(
@@ -399,8 +493,7 @@ class PackageFinder:
         Returns:
             BestMatch: The best match
         """
-        if isinstance(requirement, str):
-            requirement = packaging.requirements.Requirement(requirement)
+        requirement = self._coerce_requirement(requirement)
         packages = self._find_packages_from_requirement(requirement, allow_yanked)
         first_iter, second_iter = itertools.tee(packages)
         candidates = LazySequence(first_iter)
@@ -445,8 +538,6 @@ class PackageFinder:
         Returns:
             The path to the installable file or directory.
         """
-        import contextlib
-
         if hashes is None:
             hashes = link.hash_option
 
@@ -488,6 +579,208 @@ class PackageFinder:
         if hashes is None:
             hashes = link.hash_option
         return download_link(
+            self.session,
+            link,
+            pathlib.Path(location),
+            hashes,
+            download_reporter,
+        )
+
+
+class AsyncPackageFinder(_BasePackageFinder):
+    """Async counterpart to :class:`PackageFinder`.
+
+    Accepts any :class:`~unearth.fetchers.AsyncFetcher` implementation such as
+    :class:`~unearth.fetchers.AsyncPyPIClient` (httpx2) or a custom adapter
+    wrapping another async HTTP library (e.g., ``aiohttp`` or ``httpx``).
+    When no ``session`` is provided, creates an :class:`AsyncPyPIClient` lazily
+    (use as ``async with AsyncPackageFinder(...) as finder:`` or call
+    ``await finder.aclose()`` to close it cleanly).
+    """
+
+    def __init__(
+        self,
+        session: AsyncFetcher | None = None,
+        *,
+        index_urls: Iterable[str] = (),
+        find_links: Iterable[str] = (),
+        trusted_hosts: Iterable[str] = (),
+        target_python: TargetPython | None = None,
+        ignore_compatibility: bool = False,
+        no_binary: Iterable[str] = (),
+        only_binary: Iterable[str] = (),
+        prefer_binary: Iterable[str] = (),
+        respect_source_order: bool = False,
+        verbosity: int = 0,
+        exclude_newer_than: datetime | None = None,
+    ) -> None:
+        super().__init__(
+            index_urls=index_urls,
+            find_links=find_links,
+            trusted_hosts=trusted_hosts,
+            target_python=target_python,
+            ignore_compatibility=ignore_compatibility,
+            no_binary=no_binary,
+            only_binary=only_binary,
+            prefer_binary=prefer_binary,
+            respect_source_order=respect_source_order,
+            verbosity=verbosity,
+            exclude_newer_than=exclude_newer_than,
+        )
+        self._session = session
+        self._owns_session = session is None
+
+    @property
+    def session(self) -> AsyncFetcher:
+        if self._session is None:
+            session = AsyncPyPIClient(trusted_hosts=self.trusted_hosts)
+            session.auth = MultiDomainBasicAuth(index_urls=self._index_urls())
+            self._session = session
+        return self._session
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Close the internally created async session, if any."""
+        if self._owns_session and self._session is not None:
+            aclose = getattr(self._session, "aclose", None)
+            if aclose is not None:
+                await aclose()
+            self._session = None
+
+    async def _evaluate_hashes(
+        self, packages: Iterable[Package], hashes: dict[str, list[str]]
+    ) -> list[Package]:
+        if not hashes:
+            return list(packages)
+        result: list[Package] = []
+        for pkg in packages:
+            if await async_validate_hashes(pkg, hashes, self.session):
+                result.append(pkg)
+        return result
+
+    async def _find_packages(
+        self, package_name: str, allow_yanked: bool = False
+    ) -> list[Package]:
+        evaluator = self.build_evaluator(package_name, allow_yanked)
+
+        async def find_one_source(source: Source) -> list[Package]:
+            link, expand = await asyncio.to_thread(
+                self._build_source_request, source, package_name
+            )
+            links = await async_collect_links_from_location(
+                self.session, link, expand=expand, headers=self.headers
+            )
+            return list(self._evaluate_links(links, evaluator))
+
+        tasks = [
+            asyncio.create_task(find_one_source(source)) for source in self.sources
+        ]
+        try:
+            per_source = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return list(self._sort_source_packages(per_source))
+
+    async def find_all_packages(
+        self,
+        package_name: str,
+        allow_yanked: bool = False,
+        hashes: dict[str, list[str]] | None = None,
+    ) -> Sequence[Package]:
+        """Find all packages with the given package name, best match first."""
+        packages = await self._find_packages(package_name, allow_yanked)
+        return await self._evaluate_hashes(packages, hashes=hashes or {})
+
+    async def _find_packages_from_requirement(
+        self,
+        requirement: packaging.requirements.Requirement,
+        allow_yanked: bool | None = None,
+    ) -> list[Package]:
+        resolved_yanked = self._resolve_allow_yanked(requirement, allow_yanked)
+        if requirement.url:
+            return [Package(requirement.name, None, link=Link(requirement.url))]
+        return await self._find_packages(requirement.name, resolved_yanked)
+
+    async def find_matches(
+        self,
+        requirement: packaging.requirements.Requirement | str,
+        allow_yanked: bool | None = None,
+        allow_prereleases: bool | None = None,
+        hashes: dict[str, list[str]] | None = None,
+    ) -> Sequence[Package]:
+        """Find all packages matching the given requirement, best match first."""
+        requirement = self._coerce_requirement(requirement)
+        packages = await self._find_packages_from_requirement(requirement, allow_yanked)
+        matched = self._evaluate_packages(packages, requirement, allow_prereleases)
+        return await self._evaluate_hashes(matched, hashes=hashes or {})
+
+    async def find_best_match(
+        self,
+        requirement: packaging.requirements.Requirement | str,
+        allow_yanked: bool | None = None,
+        allow_prereleases: bool | None = None,
+        hashes: dict[str, list[str]] | None = None,
+    ) -> BestMatch:
+        """Find the best match for the given requirement."""
+        requirement = self._coerce_requirement(requirement)
+        candidates = await self._find_packages_from_requirement(
+            requirement, allow_yanked
+        )
+        matched = self._evaluate_packages(candidates, requirement, allow_prereleases)
+        applicable = await self._evaluate_hashes(matched, hashes=hashes or {})
+        best_match = applicable[0] if applicable else None
+        return BestMatch(best_match, applicable, candidates)
+
+    async def download_and_unpack(
+        self,
+        link: Link,
+        location: str | pathlib.Path,
+        download_dir: str | pathlib.Path | None = None,
+        hashes: dict[str, list[str]] | None = None,
+        download_reporter: DownloadReporter = noop_download_reporter,
+        unpack_reporter: UnpackReporter = noop_unpack_reporter,
+    ) -> pathlib.Path:
+        """Download and unpack the package at the given link asynchronously."""
+        if hashes is None:
+            hashes = link.hash_option
+
+        async with contextlib.AsyncExitStack() as stack:
+            if download_dir is None:
+                download_dir = await stack.enter_async_context(
+                    _async_temporary_directory(prefix="unearth-download-")
+                )
+            file = await async_unpack_link(
+                self.session,
+                link,
+                pathlib.Path(download_dir),
+                pathlib.Path(location),
+                hashes,
+                verbosity=self.verbosity,
+                download_reporter=download_reporter,
+                unpack_reporter=unpack_reporter,
+            )
+        return file.joinpath(link.subdirectory) if link.subdirectory else file
+
+    async def download(
+        self,
+        link: Link,
+        location: str | pathlib.Path,
+        hashes: dict[str, list[str]] | None = None,
+        download_reporter: DownloadReporter = noop_download_reporter,
+    ) -> pathlib.Path:
+        """Download the package at the given link asynchronously without unpacking it."""
+        if hashes is None:
+            hashes = link.hash_option
+        return await async_download_link(
             self.session,
             link,
             pathlib.Path(location),

@@ -1,11 +1,8 @@
 from __future__ import annotations
 
 import contextlib
-import email.utils
 import io
 import logging
-import mimetypes
-import os
 import warnings
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -21,8 +18,11 @@ except ModuleNotFoundError:
     ) from None
 from requests.models import PreparedRequest, Response
 
-from unearth.fetchers import DEFAULT_MAX_RETRIES, DEFAULT_SECURE_ORIGINS
-from unearth.link import Link
+from unearth.fetchers.base import (
+    DEFAULT_MAX_RETRIES,
+    build_local_file_response,
+    iter_secure_origins,
+)
 from unearth.utils import build_url_from_netloc, parse_netloc
 
 logger = logging.getLogger(__name__)
@@ -44,35 +44,21 @@ class InsecureHTTPAdapter(InsecureMixin, adapters.HTTPAdapter):
 
 class LocalFSAdapter(adapters.BaseAdapter):
     def send(self, request: PreparedRequest, *args: Any, **kwargs: Any) -> Response:
-        link = Link(cast(str, request.url))
-        path = link.file_path
+        url = cast(str, request.url)
+        spec = build_local_file_response(
+            request.method or "GET", url, allowed_methods=None
+        )
         resp = Response()
-        resp.status_code = 200
-        resp.url = cast(str, request.url)
+        resp.status_code = spec.status_code
+        resp.reason = spec.reason
+        resp.url = url
         resp.request = request
-
-        try:
-            stats = os.stat(path)
-        except OSError as exc:
-            # format the exception raised as a io.BytesIO object,
-            # to return a better error message:
-            resp.status_code = 404
-            resp.reason = type(exc).__name__
-            resp.raw = io.BytesIO(f"{resp.reason}: {exc}".encode())
-        else:
-            modified = email.utils.formatdate(stats.st_mtime, usegmt=True)
-            content_type = mimetypes.guess_type(path)[0] or "text/plain"
-            resp.headers.update(
-                {
-                    "Content-Type": content_type,
-                    "Content-Length": str(stats.st_size),
-                    "Last-Modified": modified,
-                }
-            )
-
-            resp.raw = open(path, "rb")  # noqa: SIM115
+        resp.headers.update(spec.headers)
+        if spec.path is not None:
+            resp.raw = open(spec.path, "rb")  # noqa: SIM115
             resp.close = resp.raw.close  # type: ignore[method-assign]
-
+        else:
+            resp.raw = io.BytesIO(spec.body)
         return resp
 
     def close(self) -> None:
@@ -155,9 +141,7 @@ class PyPISession(Session):
                 self.mount(url + ":", self._insecure_adapter)
 
     def iter_secure_origins(self) -> Iterable[tuple[str, str, str]]:
-        yield from DEFAULT_SECURE_ORIGINS
-        for host, port in self._trusted_host_ports:
-            yield ("*", host, "*" if port is None else str(port))
+        return iter_secure_origins(self._trusted_host_ports)
 
     @contextlib.contextmanager
     def get_stream(

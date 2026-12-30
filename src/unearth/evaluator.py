@@ -21,7 +21,9 @@ from packaging.utils import (
 )
 from packaging.version import InvalidVersion, Version
 
-from unearth.fetchers import Fetcher
+from unearth.errors import UnpackError
+from unearth.fetchers import AsyncFetcher, Fetcher
+from unearth.fetchers.base import ResponseStatusLike, get_response_reason
 from unearth.link import Link
 from unearth.pep425tags import get_supported
 from unearth.utils import (
@@ -314,16 +316,58 @@ def evaluate_package(
     return True
 
 
-def _get_hash(link: Link, hash_name: str, session: Fetcher) -> str:
-    hasher = hashlib.new(hash_name)
-    with session.get_stream(link.normalized) as resp:
-        for chunk in resp.iter_bytes(chunk_size=1024 * 8):
-            hasher.update(chunk)
-    digest = hasher.hexdigest()
+def _record_link_hash(link: Link, hash_name: str, digest: str) -> str:
     if not link.hashes:
         link.hashes = {}
     link.hashes[hash_name] = digest
     return digest
+
+
+def _check_known_hashes(
+    link: Link, hashes: dict[str, list[str]]
+) -> tuple[bool | None, str, list[str]]:
+    """Sans-I/O check against hashes already embedded on the link.
+
+    Returns ``(result, hash_name, allowed_hashes)``. When ``result`` is a
+    ``bool``, no network fetch is needed; when ``None``, the caller must stream
+    the link content and hash it with ``hash_name``.
+    """
+    link_hashes = link.hash_option
+    if link_hashes:
+        for hash_name, allowed_hashes in hashes.items():
+            if hash_name in link_hashes:
+                given_hash = link_hashes[hash_name][0]
+                return given_hash in allowed_hashes, hash_name, allowed_hashes
+    hash_name, allowed_hashes = next(iter(hashes.items()))
+    return None, hash_name, allowed_hashes
+
+
+def _check_hash_response(resp: ResponseStatusLike, link: Link) -> None:
+    """Validate response status before hashing streamed bytes."""
+    if not (200 <= resp.status_code < 300):
+        reason = get_response_reason(resp)
+        detail = f"HTTP {resp.status_code} {reason}".strip()
+        raise UnpackError(
+            f"Failed to fetch {link.redacted} for hash validation: {detail}"
+        )
+
+
+def _get_hash(link: Link, hash_name: str, session: Fetcher) -> str:
+    hasher = hashlib.new(hash_name)
+    with session.get_stream(link.normalized) as resp:
+        _check_hash_response(resp, link)
+        for chunk in resp.iter_bytes(chunk_size=1024 * 8):
+            hasher.update(chunk)
+    return _record_link_hash(link, hash_name, hasher.hexdigest())
+
+
+async def _async_get_hash(link: Link, hash_name: str, session: AsyncFetcher) -> str:
+    hasher = hashlib.new(hash_name)
+    async with session.get_stream(link.normalized) as resp:
+        _check_hash_response(resp, link)
+        async for chunk in resp.aiter_bytes(chunk_size=1024 * 8):
+            hasher.update(chunk)
+    return _record_link_hash(link, hash_name, hasher.hexdigest())
 
 
 def validate_hashes(
@@ -331,14 +375,21 @@ def validate_hashes(
 ) -> bool:
     if not hashes:
         return True
-    link = package.link
-    link_hashes = link.hash_option
-    if link_hashes:
-        for hash_name, allowed_hashes in hashes.items():
-            if hash_name in link_hashes:
-                given_hash = link_hashes[hash_name][0]
-                return given_hash in allowed_hashes
+    result, hash_name, allowed_hashes = _check_known_hashes(package.link, hashes)
+    if result is not None:
+        return result
+    given_hash = _get_hash(package.link, hash_name, session)
+    return given_hash in allowed_hashes
 
-    hash_name, allowed_hashes = next(iter(hashes.items()))
-    given_hash = _get_hash(link, hash_name, session)
+
+async def async_validate_hashes(
+    package: Package, hashes: dict[str, list[str]], session: AsyncFetcher
+) -> bool:
+    """Async counterpart to :func:`validate_hashes`."""
+    if not hashes:
+        return True
+    result, hash_name, allowed_hashes = _check_known_hashes(package.link, hashes)
+    if result is not None:
+        return result
+    given_hash = await _async_get_hash(package.link, hash_name, session)
     return given_hash in allowed_hashes

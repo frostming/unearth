@@ -1,16 +1,16 @@
 from __future__ import annotations
 
-import email.utils
-import mimetypes
-import os
 from typing import TYPE_CHECKING
 
 import httpx2
 from httpx2._config import DEFAULT_LIMITS
 from httpx2._content import IteratorByteStream
 
-from unearth.link import Link
-from unearth.utils import parse_netloc
+from unearth.fetchers._httpx2 import prepare_trusted_hosts
+from unearth.fetchers.base import (
+    build_local_file_response,
+    iter_secure_origins,
+)
 
 if TYPE_CHECKING:
     import ssl
@@ -23,14 +23,6 @@ if TYPE_CHECKING:
     VerifyTypes = ssl.SSLContext | bool | str
 
 
-def is_absolute_url(self) -> bool:
-    return self._uri_reference.scheme or self._uri_reference.host
-
-
-# Patch the is_absolute_url method of httpx2.URL to allow file:// URLs
-httpx2.URL.is_absolute_url = property(is_absolute_url)
-
-
 class FileByteStream(IteratorByteStream):
     def close(self) -> None:
         self._stream.close()  # type: ignore[attr-defined]
@@ -38,30 +30,18 @@ class FileByteStream(IteratorByteStream):
 
 class LocalFSTransport(httpx2.BaseTransport):
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
-        link = Link(str(request.url))
-        path = link.file_path
-        if request.method != "GET":
-            return httpx2.Response(status_code=405)
-
-        try:
-            stats = os.stat(path)
-        except OSError as exc:
-            # format the exception raised as a io.BytesIO object,
-            # to return a better error message:
-            return httpx2.Response(status_code=404, text=f"{type(exc).__name__}: {exc}")
-        else:
-            modified = email.utils.formatdate(stats.st_mtime, usegmt=True)
-            content_type = mimetypes.guess_type(path)[0] or "text/plain"
-            headers = {
-                "Content-Type": content_type,
-                "Content-Length": str(stats.st_size),
-                "Last-Modified": modified,
-            }
+        spec = build_local_file_response(request.method, str(request.url))
+        if spec.path is not None:
             return httpx2.Response(
-                status_code=200,
-                headers=headers,
-                stream=FileByteStream(path.open("rb")),
+                status_code=spec.status_code,
+                headers=spec.headers,
+                stream=FileByteStream(spec.path.open("rb")),
             )
+        return httpx2.Response(
+            status_code=spec.status_code,
+            headers=spec.headers,
+            content=spec.body,
+        )
 
 
 class PyPIClient(httpx2.Client):
@@ -86,7 +66,7 @@ class PyPIClient(httpx2.Client):
         timeout: TimeoutTypes = 10.0,
         **kwargs: Any,
     ) -> None:
-        self._trusted_host_ports: set[tuple[str, int | None]] = set()
+        hosts, self._trusted_host_ports = prepare_trusted_hosts(trusted_hosts)
         # Due to lack of ability of retry behavior in httpx2, we don't support it for simplicity
         insecure_transport = httpx2.HTTPTransport(
             verify=False,
@@ -98,9 +78,7 @@ class PyPIClient(httpx2.Client):
         )
 
         mounts: dict[str, httpx2.BaseTransport] = {"file://": LocalFSTransport()}
-        for host in trusted_hosts:
-            hostname, port = parse_netloc(host)
-            self._trusted_host_ports.add((hostname, port))
+        for host in hosts:
             mounts[f"all://{host}"] = insecure_transport
 
         mounts.update(kwargs.pop("mounts", {}))
@@ -123,8 +101,4 @@ class PyPIClient(httpx2.Client):
         return self.stream("GET", url, headers=headers)
 
     def iter_secure_origins(self) -> Iterable[tuple[str, str, str]]:
-        from unearth.fetchers import DEFAULT_SECURE_ORIGINS
-
-        yield from DEFAULT_SECURE_ORIGINS
-        for host, port in self._trusted_host_ports:
-            yield ("*", host, "*" if port is None else str(port))
+        return iter_secure_origins(self._trusted_host_ports)
