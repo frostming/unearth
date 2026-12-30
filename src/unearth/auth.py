@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import abc
+import asyncio
+import functools
 import getpass
 import logging
 import os
 import shutil
 import subprocess
+import weakref
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import SplitResult, urlparse, urlsplit
 
 from httpx2 import URL, Auth, BasicAuth
 
+from unearth.fetchers.base import await_uninterruptible
 from unearth.utils import commonprefix, get_netrc_auth, split_auth_from_url
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable
+    from collections.abc import AsyncGenerator, Callable, Generator, Iterable
     from typing import Any
 
     from httpx2 import Request, Response
@@ -196,6 +200,17 @@ class MultiDomainBasicAuth(Auth):
 
         self._cached_passwords: dict[str, AuthInfo] = {}
         self._credentials_to_save: tuple[str, str, str] | None = None
+        self._prompt_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
+
+    def _get_prompt_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._prompt_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._prompt_locks[loop] = lock
+        return lock
 
     def _get_auth_from_index_url(self, url: str) -> tuple[MaybeAuth, str | None]:
         """Return the extracted auth and the original index URL matching
@@ -336,6 +351,13 @@ class MultiDomainBasicAuth(Auth):
 
         return req
 
+    def _prompt_credentials(
+        self, netloc: str, username: str | None
+    ) -> tuple[str | None, str | None, bool]:
+        if _expect_argument(self._prompt_for_password, "username"):
+            return self._prompt_for_password(netloc, username)
+        return self._prompt_for_password(netloc)
+
     def auth_flow(self, request: Request) -> Generator[Request, Response, None]:
         url, username, password = self._get_url_and_credentials(str(request.url))
         request.url = URL(url)
@@ -361,20 +383,16 @@ class MultiDomainBasicAuth(Auth):
             # We are not able to prompt the user so simply return the response
             if not self.prompting:
                 return
-
-            if _expect_argument(self._prompt_for_password, "username"):
-                username, password, save = self._prompt_for_password(netloc, username)
-            else:
-                username, password, save = self._prompt_for_password(netloc)
+            username, password, save = self._prompt_credentials(netloc, username)
 
         # Store the new username and password to use for future requests
-        self._credentials_to_save = None
+        credentials_to_save: tuple[str, str, str] | None = None
         if username is not None and password is not None:
             self._cached_passwords[netloc] = (username, password)
 
             # Prompt to save the password to keyring
             if save and self._should_save_password_to_keyring():
-                self._credentials_to_save = (netloc, username, password)
+                credentials_to_save = (netloc, username, password)
 
         # Add our new username and password to the request
         basic_auth = BasicAuth(username or "", password or "")
@@ -384,10 +402,90 @@ class MultiDomainBasicAuth(Auth):
         self.warn_on_401(response)
 
         # On successful request, save the credentials that were used to
-        # keyring. (Note that if the user responded "no" above, this member
-        # is not set and nothing will be saved.)
-        if self._credentials_to_save:
-            self.save_credentials(response)
+        # keyring. (Note that if the user responded "no" above, this local
+        # variable is None and nothing will be saved.)
+        if credentials_to_save:
+            self._save_credentials_to_keyring(response, credentials_to_save)
+
+    async def async_auth_flow(
+        self, request: Request
+    ) -> AsyncGenerator[Request, Response]:
+        """Async auth flow that offloads blocking netrc/keyring/prompt I/O.
+
+        Pending credentials to save are kept local to each exchange so
+        concurrent 401 challenges cannot clobber each other, and interactive
+        prompts are serialized per event loop.
+        """
+        url, username, password = await asyncio.to_thread(
+            self._get_url_and_credentials, str(request.url)
+        )
+        initial_creds = (username, password)
+        request.url = URL(url)
+
+        if username is not None and password is not None:
+            basic_auth = BasicAuth(username, password)
+            request = next(basic_auth.auth_flow(request))
+
+        response = yield request
+
+        if response.status_code != 401:
+            return
+
+        username, password = await asyncio.to_thread(
+            functools.partial(
+                self._get_new_credentials,
+                url,
+                allow_netrc=False,
+                allow_keyring=True,
+            )
+        )
+
+        save = False
+        netloc = response.url.netloc.decode()
+        credentials_to_save: tuple[str, str, str] | None = None
+
+        if password is None:
+            if not self.prompting:
+                return
+            async with self._get_prompt_lock():
+                cached = self._cached_passwords.get(netloc)
+                if (
+                    cached is not None
+                    and cached[1]
+                    and cached != initial_creds
+                    and (username is None or cached[0] == username)
+                ):
+                    username, password = cached
+                else:
+                    username, password, save = await await_uninterruptible(
+                        asyncio.to_thread(self._prompt_credentials, netloc, username)
+                    )
+                    if username is not None and password is not None:
+                        self._cached_passwords[netloc] = (
+                            username,
+                            password,
+                        )
+                        if save and await await_uninterruptible(
+                            asyncio.to_thread(self._should_save_password_to_keyring)
+                        ):
+                            credentials_to_save = (
+                                netloc,
+                                username,
+                                password,
+                            )
+        elif username is not None:
+            self._cached_passwords[netloc] = (username, password)
+
+        basic_auth = BasicAuth(username or "", password or "")
+        request = next(basic_auth.auth_flow(request))
+
+        response = yield request
+        self.warn_on_401(response)
+
+        if credentials_to_save:
+            await asyncio.to_thread(
+                self._save_credentials_to_keyring, response, credentials_to_save
+            )
 
     # Factored out to allow for easy patching in tests
     def _prompt_for_password(
@@ -483,18 +581,25 @@ class MultiDomainBasicAuth(Auth):
                 resp.request.url,
             )
 
+    def _save_credentials_to_keyring(
+        self,
+        resp: Response | RequestsResponse,
+        creds: tuple[str, str, str] | None,
+    ) -> None:
+        if not creds or resp.status_code >= 400:
+            return
+        keyring = get_keyring_provider()
+        assert keyring is not None, "should never reach here without keyring"
+        try:
+            logger.info("Saving credentials to keyring")
+            keyring.save_auth_info(*creds)
+        except Exception:
+            logger.exception("Failed to save credentials")
+
     def save_credentials(
         self, resp: Response | RequestsResponse, **kwargs: Any
     ) -> None:
         """Response callback to save credentials on success."""
-        keyring = get_keyring_provider()
-        assert keyring is not None, "should never reach here without keyring"
-
         creds = self._credentials_to_save
         self._credentials_to_save = None
-        if creds and resp.status_code < 400:
-            try:
-                logger.info("Saving credentials to keyring")
-                keyring.save_auth_info(*creds)
-            except Exception:
-                logger.exception("Failed to save credentials")
+        self._save_credentials_to_keyring(resp, creds)

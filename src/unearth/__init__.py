@@ -8,11 +8,12 @@ A utility to fetch and download python packages
 
 from unearth.errors import HashMismatchError, UnpackError, URLError, VCSBackendError
 from unearth.evaluator import Package, TargetPython
-from unearth.finder import BestMatch, PackageFinder, Source
+from unearth.finder import AsyncPackageFinder, BestMatch, PackageFinder, Source
 from unearth.link import Link
 from unearth.vcs import vcs_support
 
 __all__ = [
+    "AsyncPackageFinder",
     "BestMatch",
     "HashMismatchError",
     "Link",

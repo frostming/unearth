@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import errno
 import functools
 import hashlib
@@ -11,16 +13,25 @@ import os
 import shutil
 import stat
 import tarfile
+import tempfile
+import threading
+import time
 import zipfile
 from collections.abc import Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, cast
+from typing import IO, TYPE_CHECKING, Any, cast
 
 import httpx2
 
 from unearth.errors import HashMismatchError, UnpackError
-from unearth.fetchers import Fetcher
+from unearth.fetchers import AsyncFetcher, Fetcher
+from unearth.fetchers.base import (
+    ResponseStatusLike,
+    await_uninterruptible,
+    get_header,
+    get_response_reason,
+)
 from unearth.link import Link
 from unearth.utils import (
     BZ2_EXTENSIONS,
@@ -32,6 +43,42 @@ from unearth.utils import (
     iter_with_callback,
 )
 from unearth.vcs import vcs_support
+
+# Capture os.replace at import time for atomic publication of temporary download
+# files, keeping module-level os.replace used by _finalize_downloaded_artifact
+# independently patchable in tests.
+_os_replace = os.replace
+_WIN_REPLACE_RETRY_ERRORS = frozenset({5, 32})  # ERROR_ACCESS_DENIED, SHARING_VIOLATION
+_WIN_REPLACE_LOCK = threading.Lock()
+WRITE_BUFFER_SIZE = 64 * 1024
+
+
+def _atomic_replace(src: Path, dst: Path) -> None:
+    """Atomically replace ``dst`` with ``src``.
+
+    On Windows, concurrent ``MoveFileExW`` calls or transient readers/scanners
+    holding ``dst`` can raise ``PermissionError`` (WinError 5 or 32). Serialize
+    in-process renames and retry briefly on those transient sharing errors.
+    """
+    if os.name != "nt":
+        _os_replace(src, dst)
+        return
+
+    delay = 0.005
+    for attempt in range(10):
+        try:
+            with _WIN_REPLACE_LOCK:
+                _os_replace(src, dst)
+            return
+        except PermissionError as exc:
+            if (
+                getattr(exc, "winerror", None) not in _WIN_REPLACE_RETRY_ERRORS
+                or attempt == 9
+            ):
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.1)
+
 
 HTTPErrors: tuple[type[Exception], ...] = (httpx2.HTTPError,)
 try:
@@ -181,14 +228,20 @@ class HashValidator:
 
 
 def _check_downloaded(path: Path, hashes: dict[str, list[str]] | None) -> bool:
-    """Check if the file has been downloaded."""
+    """Check if the file has been downloaded and matches ``hashes``.
+
+    Leaves stale or mismatched files in place rather than unlinking them so
+    concurrent downloads cannot delete an artifact just published via atomic
+    ``os.replace()`` by another caller.
+    """
     if not path.is_file():
         return False
     try:
         HashValidator(Link.from_path(path), hashes).validate_path(path)
+    except FileNotFoundError:
+        return False
     except HashMismatchError:
         logger.debug("File exists at %s, but the hashes don't match", path)
-        path.unlink()
         return False
     logger.debug("The file is already downloaded: %s", path)
     return True
@@ -331,6 +384,238 @@ def _untar_archive(filename: Path, location: Path, reporter: UnpackReporter) -> 
                     set_extracted_file_to_default_mode_plus_executable(path)
 
 
+def _finalize_downloaded_artifact(
+    artifact: Path,
+    link: Link,
+    location: Path,
+    unpack_reporter: UnpackReporter,
+) -> Path:
+    """Move wheel or unpack sdist into ``location`` (shared by sync & async)."""
+    if artifact.is_dir():
+        return artifact
+    if link.is_wheel:
+        if link.is_file:
+            # Use the local file directly
+            return artifact
+        target_file = location / link.filename
+        if target_file != artifact:
+            # For wheels downloaded from remote locations, move it to the destination.
+            try:
+                os.replace(artifact, target_file)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                with TemporaryDirectory(dir=location) as temp_dir:
+                    temp_file = Path(temp_dir) / artifact.name
+                    shutil.copy2(artifact, temp_file)
+                    os.replace(temp_file, target_file)
+                artifact.unlink()
+        return target_file
+
+    unpack_archive(artifact, location, reporter=unpack_reporter)
+    return location
+
+
+def _prepare_download_response(resp: ResponseStatusLike, link: Link) -> int | None:
+    """Validate response status, log download metadata, and return total size."""
+    if not (200 <= resp.status_code < 300):
+        reason = get_response_reason(resp)
+        detail = f"HTTP {resp.status_code} {reason}".strip()
+        raise UnpackError(f"Download failed: {detail} for {link.redacted}")
+    content_length = get_header(resp.headers, "Content-Length")
+    try:
+        total: int | None = int(content_length) if content_length is not None else None
+    except (ValueError, TypeError):
+        total = None
+    if getattr(resp, "from_cache", False):
+        logger.info("Using cached %s", link)
+    else:
+        size = format_size(content_length or "")
+        logger.info("Downloading %s (%s)", link, size)
+    return total
+
+
+class _DownloadProgress:
+    """Shared sans-I/O state tracking download progress and hash validation."""
+
+    def __init__(
+        self,
+        link: Link,
+        validator: HashValidator,
+        reporter: DownloadReporter,
+        total: int | None,
+    ) -> None:
+        self._link = link
+        self._validator = validator
+        self._reporter = reporter
+        self._total = total
+        self.completed = 0
+
+    def record_chunk(self, chunk: bytes) -> None:
+        self._validator.update(chunk)
+        self.completed += len(chunk)
+        self._reporter(self._link, self.completed, self._total)
+
+
+def _create_temp_download_file(
+    download_dir: Path, filename: str
+) -> tuple[Path, IO[bytes]]:
+    """Create a unique temporary file in ``download_dir`` for atomic publishing."""
+    tmp = tempfile.NamedTemporaryFile(  # noqa: SIM115
+        mode="wb",
+        prefix=f".{filename}.",
+        suffix=".tmp",
+        dir=download_dir,
+        delete=False,
+    )
+    return Path(tmp.name), tmp
+
+
+def _cleanup_temp_file(temp_path: Path) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        temp_path.unlink()
+
+
+class _AsyncTempFileWriter:
+    """Cancellation-safe worker-thread writer for atomic async file downloads.
+
+    All filesystem operations (open, write, close, atomic replace, cleanup)
+    execute on worker threads under a shared lock so task cancellation cannot
+    leak file descriptors or leave partial artifacts behind.
+    """
+
+    def __init__(self, download_dir: Path, filename: str) -> None:
+        self._download_dir = download_dir
+        self._filename = filename
+        self._temp_path: Path | None = None
+        self._file: IO[bytes] | None = None
+        self._published = False
+        self._aborted = False
+        self._lock = threading.Lock()
+        self._in_flight: asyncio.Task[Any] | None = None
+        self._abort_task: asyncio.Task[None] | None = None
+
+    def _open_sync(self) -> None:
+        with self._lock:
+            if self._aborted:
+                return
+            temp_path, file_obj = _create_temp_download_file(
+                self._download_dir, self._filename
+            )
+            if self._aborted:
+                file_obj.close()
+                _cleanup_temp_file(temp_path)
+                return
+            self._temp_path = temp_path
+            self._file = file_obj
+
+    def _write_sync(self, data: bytes) -> None:
+        with self._lock:
+            if self._aborted or self._file is None:
+                return
+            self._file.write(data)
+
+    def _close_sync(self) -> None:
+        with self._lock:
+            file_obj, self._file = self._file, None
+            if file_obj is not None:
+                file_obj.close()
+
+    def _publish_sync(self, artifact: Path) -> None:
+        with self._lock:
+            file_obj, self._file = self._file, None
+            if file_obj is not None:
+                file_obj.close()
+            if self._aborted or self._temp_path is None:
+                return
+            _atomic_replace(self._temp_path, artifact)
+            self._published = True
+
+    def _abort_sync(self) -> None:
+        with self._lock:
+            self._aborted = True
+            file_obj, self._file = self._file, None
+            if file_obj is not None:
+                file_obj.close()
+            if not self._published and self._temp_path is not None:
+                _cleanup_temp_file(self._temp_path)
+                self._temp_path = None
+
+    async def _run_worker(self, func: Any, *args: Any) -> Any:
+        task: asyncio.Task[Any] = asyncio.ensure_future(asyncio.to_thread(func, *args))
+        self._in_flight = task
+        done = asyncio.Event()
+        task.add_done_callback(lambda _t: done.set())
+        retrieved = False
+        try:
+            if not task.done():
+                await done.wait()
+            retrieved = True
+            return task.result()
+        finally:
+            if task.done():
+                if not retrieved and not task.cancelled():
+                    task.exception()
+                if self._in_flight is task:
+                    self._in_flight = None
+
+    async def open(self) -> None:
+        await self._run_worker(self._open_sync)
+
+    async def write(self, data: bytes) -> None:
+        if data:
+            await self._run_worker(self._write_sync, data)
+
+    async def close(self) -> None:
+        await self._run_worker(self._close_sync)
+
+    async def publish(self, artifact: Path) -> None:
+        await self._run_worker(self._publish_sync, artifact)
+
+    async def abort(self) -> None:
+        self._aborted = True
+        if self._abort_task is None:
+            in_flight, self._in_flight = self._in_flight, None
+
+            async def _finish() -> None:
+                if in_flight is not None:
+                    with contextlib.suppress(BaseException):
+                        await in_flight
+                if not self._published:
+                    await asyncio.to_thread(self._abort_sync)
+
+            self._abort_task = asyncio.ensure_future(_finish())
+        await await_uninterruptible(self._abort_task)
+
+
+def _prepare_local_download(
+    link: Link,
+    download_dir: Path,
+    hashes: dict[str, list[str]] | None,
+    validator: HashValidator,
+) -> tuple[Path, bool]:
+    """Handle local files or already-cached remote artifacts.
+
+    Returns ``(artifact_path, needs_network_download)``.
+    """
+    if link.is_file:
+        if link.file_path.is_dir():
+            logger.info(
+                "The file %s is a local directory, use it directly",
+                display_path(link.file_path),
+            )
+            return link.file_path, False
+        artifact = link.file_path
+        validator.validate_path(artifact)
+        return artifact, False
+
+    download_dir.mkdir(parents=True, exist_ok=True)
+    artifact = download_dir / link.filename
+    if _check_downloaded(artifact, hashes):
+        return artifact, False
+    return artifact, True
+
+
 def unpack_link(
     session: Fetcher,
     link: Link,
@@ -371,29 +656,7 @@ def unpack_link(
         hashes,
         download_reporter=download_reporter,
     )
-    if artifact.is_dir():
-        return artifact
-    if link.is_wheel:
-        if link.is_file:
-            # Use the local file directly
-            return artifact
-        target_file = location / link.filename
-        if target_file != artifact:
-            # For wheels downloaded from remote locations, move it to the destination.
-            try:
-                os.replace(artifact, target_file)
-            except OSError as error:
-                if error.errno != errno.EXDEV:
-                    raise
-                with TemporaryDirectory(dir=location) as temp_dir:
-                    temp_file = Path(temp_dir) / artifact.name
-                    shutil.copy2(artifact, temp_file)
-                    os.replace(temp_file, target_file)
-                artifact.unlink()
-        return target_file
-
-    unpack_archive(artifact, location, reporter=unpack_reporter)
-    return location
+    return _finalize_downloaded_artifact(artifact, link, location, unpack_reporter)
 
 
 def download_link(
@@ -403,48 +666,123 @@ def download_link(
     hashes: dict[str, list[str]] | None = None,
     download_reporter: DownloadReporter = noop_download_reporter,
 ) -> Path:
-    """Download an artifact link without unpacking it."""
+    """Download an artifact link without unpacking it.
+
+    Streams into a unique temporary file in ``download_dir``, validates hashes,
+    and publishes atomically via ``os.replace()`` so interrupted, failed, or
+    concurrent downloads never leave partial files at the target path.
+    """
     if link.is_vcs:
         raise UnpackError("VCS links cannot be downloaded without unpacking")
 
     validator = HashValidator(link, hashes)
-    if link.is_file:
-        if link.file_path.is_dir():
-            logger.info(
-                "The file %s is a local directory, use it directly",
-                display_path(link.file_path),
-            )
-            return link.file_path
-        artifact = link.file_path
-        validator.validate_path(artifact)
-    else:
-        # A remote artifact link, check the download dir first.
-        download_dir.mkdir(parents=True, exist_ok=True)
-        artifact = download_dir / link.filename
-        if not _check_downloaded(artifact, hashes):
-            with session.get_stream(link.normalized) as resp:
-                try:
-                    resp.raise_for_status()
-                except HTTPErrors as e:
-                    raise UnpackError(f"Download failed: {e}") from None
-                try:
-                    total = int(resp.headers["Content-Length"])
-                except (KeyError, ValueError, TypeError):
-                    total = None
-                if getattr(resp, "from_cache", False):
-                    logger.info("Using cached %s", link)
-                else:
-                    size = format_size(resp.headers.get("Content-Length", ""))
-                    logger.info("Downloading %s (%s)", link, size)
-                with artifact.open("wb") as f:
-                    callback = functools.partial(download_reporter, link, total=total)
-                    for chunk in iter_with_callback(
-                        resp.iter_bytes(chunk_size=READ_CHUNK_SIZE),
-                        callback,
-                        stepper=len,
-                    ):
+    artifact, needs_download = _prepare_local_download(
+        link, download_dir, hashes, validator
+    )
+    if needs_download:
+        with session.get_stream(link.normalized) as resp:
+            total = _prepare_download_response(resp, link)
+            progress = _DownloadProgress(link, validator, download_reporter, total)
+            temp_path, f = _create_temp_download_file(download_dir, link.filename)
+            published = False
+            try:
+                with f:
+                    for chunk in resp.iter_bytes(chunk_size=READ_CHUNK_SIZE):
                         if chunk:
-                            validator.update(chunk)
                             f.write(chunk)
-            validator.validate()
+                            progress.record_chunk(chunk)
+                validator.validate()
+                _atomic_replace(temp_path, artifact)
+                published = True
+            finally:
+                if not published:
+                    _cleanup_temp_file(temp_path)
+    return artifact
+
+
+async def async_unpack_link(
+    session: AsyncFetcher,
+    link: Link,
+    download_dir: Path,
+    location: Path,
+    hashes: dict[str, list[str]] | None = None,
+    verbosity: int = 0,
+    download_reporter: DownloadReporter = noop_download_reporter,
+    unpack_reporter: UnpackReporter = noop_unpack_reporter,
+) -> Path:
+    """Async counterpart to :func:`unpack_link`.
+
+    Worker-thread VCS checkout and archive extraction operations are drained
+    before ``CancelledError`` propagates so callers do not delete temporary
+    download directories or observe mutations after cancellation returns.
+    """
+    await await_uninterruptible(
+        asyncio.to_thread(location.parent.mkdir, parents=True, exist_ok=True)
+    )
+    if link.is_vcs:
+        backend = vcs_support.get_backend(cast(str, link.vcs), verbosity=verbosity)
+        download_reporter(link, 0, 1)
+        await await_uninterruptible(asyncio.to_thread(backend.fetch, link, location))
+        download_reporter(link, 1, 1)
+        return location
+
+    artifact = await async_download_link(
+        session,
+        link,
+        download_dir,
+        hashes,
+        download_reporter=download_reporter,
+    )
+    return await await_uninterruptible(
+        asyncio.to_thread(
+            _finalize_downloaded_artifact, artifact, link, location, unpack_reporter
+        )
+    )
+
+
+async def async_download_link(
+    session: AsyncFetcher,
+    link: Link,
+    download_dir: Path,
+    hashes: dict[str, list[str]] | None = None,
+    download_reporter: DownloadReporter = noop_download_reporter,
+) -> Path:
+    """Async counterpart to :func:`download_link`.
+
+    All filesystem I/O runs on worker threads, writes are batched to avoid
+    excessive thread scheduling, and artifacts are written to a unique
+    temporary file before hash validation and atomic publication.
+    """
+    if link.is_vcs:
+        raise UnpackError("VCS links cannot be downloaded without unpacking")
+
+    validator = HashValidator(link, hashes)
+    artifact, needs_download = await await_uninterruptible(
+        asyncio.to_thread(
+            _prepare_local_download, link, download_dir, hashes, validator
+        )
+    )
+    if needs_download:
+        async with session.get_stream(link.normalized) as resp:
+            total = _prepare_download_response(resp, link)
+            progress = _DownloadProgress(link, validator, download_reporter, total)
+            writer = _AsyncTempFileWriter(download_dir, link.filename)
+            buffer = bytearray()
+            try:
+                await writer.open()
+                async for chunk in resp.aiter_bytes(chunk_size=READ_CHUNK_SIZE):
+                    if chunk:
+                        buffer.extend(chunk)
+                        if len(buffer) >= WRITE_BUFFER_SIZE:
+                            await writer.write(bytes(buffer))
+                            buffer.clear()
+                        progress.record_chunk(chunk)
+                if buffer:
+                    await writer.write(bytes(buffer))
+                    buffer.clear()
+                await writer.close()
+                validator.validate()
+                await writer.publish(artifact)
+            finally:
+                await writer.abort()
     return artifact
