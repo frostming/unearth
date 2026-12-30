@@ -15,6 +15,7 @@ import stat
 import tarfile
 import tempfile
 import threading
+import time
 import zipfile
 from collections.abc import Iterable
 from pathlib import Path
@@ -46,8 +47,38 @@ from unearth.vcs import vcs_support
 # Capture os.replace at import time for atomic publication of temporary download
 # files, keeping module-level os.replace used by _finalize_downloaded_artifact
 # independently patchable in tests.
-_atomic_replace = os.replace
+_os_replace = os.replace
+_WIN_REPLACE_RETRY_ERRORS = frozenset({5, 32})  # ERROR_ACCESS_DENIED, SHARING_VIOLATION
+_WIN_REPLACE_LOCK = threading.Lock()
 WRITE_BUFFER_SIZE = 64 * 1024
+
+
+def _atomic_replace(src: Path, dst: Path) -> None:
+    """Atomically replace ``dst`` with ``src``.
+
+    On Windows, concurrent ``MoveFileExW`` calls or transient readers/scanners
+    holding ``dst`` can raise ``PermissionError`` (WinError 5 or 32). Serialize
+    in-process renames and retry briefly on those transient sharing errors.
+    """
+    if os.name != "nt":
+        _os_replace(src, dst)
+        return
+
+    delay = 0.005
+    for attempt in range(10):
+        try:
+            with _WIN_REPLACE_LOCK:
+                _os_replace(src, dst)
+            return
+        except PermissionError as exc:
+            if (
+                getattr(exc, "winerror", None) not in _WIN_REPLACE_RETRY_ERRORS
+                or attempt == 9
+            ):
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.1)
+
 
 HTTPErrors: tuple[type[Exception], ...] = (httpx2.HTTPError,)
 try:

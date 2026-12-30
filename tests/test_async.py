@@ -916,15 +916,17 @@ def test_finder_custom_headers_propagate_sync_and_async(tmp_path: Path):
         )
 
         # Sync finder
-        sync_finder = PackageFinder(
-            index_urls=[server.url_for("/simple/")],
-            find_links=[server.url_for(whl_path)],
-            ignore_compatibility=True,
-        )
-        sync_finder.headers["X-Custom-Header"] = "sync-val"
-        sync_match = sync_finder.find_best_match("demo")
-        assert sync_match.best is not None
-        sync_finder.download(sync_match.best.link, tmp_path / "sync")
+        with PyPIClient() as sync_client:
+            sync_finder = PackageFinder(
+                session=sync_client,
+                index_urls=[server.url_for("/simple/")],
+                find_links=[server.url_for(whl_path)],
+                ignore_compatibility=True,
+            )
+            sync_finder.headers["X-Custom-Header"] = "sync-val"
+            sync_match = sync_finder.find_best_match("demo")
+            assert sync_match.best is not None
+            sync_finder.download(sync_match.best.link, tmp_path / "sync")
 
         assert ("GET", "/simple/demo/", "sync-val") in seen_headers
         assert ("HEAD", whl_path, "sync-val") in seen_headers
@@ -2239,3 +2241,56 @@ def test_async_file_byte_stream_cancellation_retrieves_worker_exception(
         assert unhandled == []
 
     asyncio.run(run())
+
+
+def test_atomic_replace_retries_transient_windows_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """On Windows, _atomic_replace retries transient WinError 5 / 32
+    PermissionError and re-raises non-transient errors immediately."""
+    import unearth.preparer as preparer_mod
+
+    src = tmp_path / "temp.tmp"
+    dst = tmp_path / "final.whl"
+    src.write_bytes(b"payload")
+
+    monkeypatch.setattr(preparer_mod.os, "name", "nt")
+    sleeps: list[float] = []
+    monkeypatch.setattr(preparer_mod.time, "sleep", sleeps.append)
+
+    class _WinPermissionError(PermissionError):
+        def __init__(self, message: str, winerror: int) -> None:
+            super().__init__(message)
+            self.winerror = winerror
+
+    real_replace = preparer_mod._os_replace
+    attempts = 0
+
+    def flaky_replace(a: Path, b: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _WinPermissionError("Access is denied", 5)
+        if attempts == 2:
+            raise _WinPermissionError("Sharing violation", 32)
+        real_replace(a, b)
+
+    monkeypatch.setattr(preparer_mod, "_os_replace", flaky_replace)
+    preparer_mod._atomic_replace(src, dst)
+    assert attempts == 3
+    assert len(sleeps) == 2
+    assert dst.read_bytes() == b"payload"
+    assert not src.exists()
+
+    # Non-transient PermissionError (no matching winerror) is not retried.
+    non_transient_calls = 0
+
+    def hard_fail(a: Path, b: Path) -> None:
+        nonlocal non_transient_calls
+        non_transient_calls += 1
+        raise _WinPermissionError("Permanent error", 19)
+
+    monkeypatch.setattr(preparer_mod, "_os_replace", hard_fail)
+    with pytest.raises(PermissionError, match="Permanent error"):
+        preparer_mod._atomic_replace(src, dst)
+    assert non_transient_calls == 1
